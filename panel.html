@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>__NAME__</title>
+<style>
+:root{color-scheme:light dark;font:14px system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;padding:12px;display:flex;flex-direction:column;height:100vh;gap:8px}header,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header strong{font-size:18px}header label{margin-left:auto;max-width:100%}#session{max-width:min(100%,32em)}#follow{font-size:12px}input,textarea,button{font:inherit;color:inherit;border:1px solid #80808077;border-radius:7px;padding:7px;background:transparent}input{width:100px}button{cursor:pointer}button:disabled{opacity:.5}main{flex:1;overflow:auto;min-height:120px}article{white-space:pre-wrap;overflow-wrap:anywhere;padding:10px 0;border-bottom:1px solid #80808044}small{display:block;opacity:.75;margin-bottom:4px}article.running small,article.running .activity{opacity:.9}.activity{display:block;font-size:12px;opacity:.7;margin-top:6px}.note{display:block;font-size:12px;margin-top:6px;color:#c0392b}textarea{width:100%;resize:vertical;min-height:64px}#status{flex:1;font-size:12px}#send{background:#3368cb;color:white}#stop{border-color:#c0392b;color:#c0392b}button.relay{font-size:12px;margin-top:8px}form{display:grid;gap:6px}select{font:inherit;color:inherit;background:Canvas;border:1px solid #80808077;border-radius:7px;padding:6px;min-width:0;max-width:100%}.settings{display:flex;align-items:end;gap:10px;flex-wrap:wrap}.settings label{display:grid;gap:3px;min-width:0;font-size:12px}.settings select{font-size:14px}.settings label:first-child{max-width:100%}#workspace{font-size:12px;opacity:.75;align-self:center}.warn{color:#a34600;background:#ffda9138;border-radius:3px;padding:1px 4px}.settings [hidden]{display:none}#cwd{max-width:22em}</style></head>
+<body><header><strong>__NAME__</strong><label>Antigravity 세션 <select id="session" disabled><option value="">세션 선택</option></select></label><button id="follow" hidden>현재 대화에 연결</button></header><script type="application/json" id="catalog">__CATALOG__</script><section class="settings" aria-label="대화 설정"><label>프로파일<select id="profile" disabled><option value="light">간편 (light)</option><option value="review">검수 (review)</option><option value="workspace">작업폴더 (workspace)</option></select></label><label>모델<select id="model" disabled><option value="">CLI 설정 사용</option></select></label><label>추론 강도<select id="effort" disabled><option value="">CLI 설정 사용</option></select></label><label id="cwdLabel" hidden>작업 폴더<select id="cwd" disabled></select></label><span id="workspace"></span></section><main id="log" aria-label="대화"></main><form><textarea id="msg" placeholder="__NAME__에게 메시지 보내기" aria-label="메시지"></textarea><footer><span id="status" role="status">연결 중…</span><button type="button" id="stop" hidden>중지</button><button id="send" disabled>보내기</button></footer></form>
+<script>
+const agent='__AGENT__',other=agent==='codex'?'claude':'codex',names={codex:'Codex',claude:'Claude Code',user:'나'};
+const ASK_TIMEOUT=1_900_000;
+const $=s=>document.querySelector(s);
+let seq=0,room='',busy=false,ready=false,source=null,running=false,stopping=false;
+const pending=new Map();
+let initialized=false,bound='',legacy=false,view=0;
+let models=[],selection={model:'',effort:'',profile:'light'},settingsPending=false;
+let workspaces=[],workspace=null,selectedModelMeta=null,catalogVersion='',cachedVersion='',cachedModels=[];
+let catalogRequest=null,refreshRequest=null,lastUpdated=0;
+const turnMap=new Map(),turnOrder=[];
+function updateControls(){
+ $('#profile').disabled=!room || legacy || busy || running || settingsPending || !ready;
+ $('#model').disabled=$('#profile').disabled;
+ $('#cwdLabel').hidden=selection.profile==='light' || legacy || !room;
+ $('#cwd').disabled=$('#profile').disabled || $('#cwdLabel').hidden;
+ $('#effort').disabled=$('#model').disabled || $('#effort').options.length<2;
+ $('#session').disabled=!!bound || busy || settingsPending || !initialized;
+ $('#send').disabled=!room || legacy || !ready || busy || running || settingsPending;
+ $('#msg').disabled=!room || legacy || !ready || busy || running;
+ $('#stop').hidden=legacy || !running;
+ $('#stop').disabled=stopping;
+}
+function showSelection(){
+ const profile=$('#profile'),model=$('#model'),effort=$('#effort');
+ profile.value=selection.profile || 'light';
+ model.replaceChildren(new Option('CLI 설정 사용',''));
+ for(const row of models){
+   const option=new Option(row.label,row.id);
+   if(row.disabled){option.disabled=true;option.title=row.disabled;}
+   model.add(option);
+ }
+ if(selection.model && !models.some(row=>row.id===selection.model)){
+   const missing=new Option(selection.model+' (이전 선택)',selection.model);
+   missing.disabled=true;model.add(missing);
+ }
+ model.value=selection.model;
+ const row=models.find(item=>item.id===selection.model);
+ effort.replaceChildren(new Option('CLI 설정 사용',''));
+ for(const level of row?.levels || (selection.model ? [] : (selection.effort?[selection.effort]:[]))) effort.add(new Option(level,level));
+ effort.value=selection.effort;
+ updateControls();
+}
+function showWorkspace(ws){
+ workspace=ws;
+ const picker=$('#cwd');
+ picker.replaceChildren();
+ for(const entry of workspaces)picker.add(new Option(entry.name,entry.path));
+ picker.value=selection.cwd || ws?.path || '';
+ if(!picker.value && ws)picker.value=ws.path;
+ const el=$('#workspace');
+ if(!ws){el.textContent='';el.title='';return;}
+ const policy=ws.policy || (ws.readOnly?'읽기 전용':'CLI 기본 권한');
+ el.textContent='작업: '+ws.name+' ('+policy+')';
+ el.title=ws.path;
+}
+function visibleModels(){
+ const list=cachedVersion && cachedVersion===catalogVersion?cachedModels:[];
+ return selectedModelMeta && !list.some(row=>row.id===selectedModelMeta.id)?[...list,selectedModelMeta]:list;
+}
+async function loadSettings(){
+ settingsPending=true;updateControls();
+ const current=view;
+ try{
+   const data=await tool('model_options',{agent,room,view:'selection'});
+   if(current!==view)return;
+   selection=data.selection;selectedModelMeta=data.selectedModelMeta;catalogVersion=data.catalogVersion;
+   models=visibleModels();workspaces=data.workspaces;showWorkspace(data.workspace);
+ }finally{if(current===view){settingsPending=false;showSelection();}}
+}
+async function loadCatalog(){
+ if(!ready || legacy || catalogRequest || cachedVersion===catalogVersion)return;
+ const current=view;
+ const request=tool('model_options',{agent,room,view:'catalog',ifVersion:cachedVersion});
+ catalogRequest=request;
+ try{
+   const data=await request;if(current!==view)return;
+   if(!data.unchanged)cachedModels=data.models;
+   catalogVersion=cachedVersion=data.catalogVersion;
+   models=visibleModels();showSelection();
+ }catch(e){if(current===view)status(e.message);}
+ finally{if(catalogRequest===request)catalogRequest=null;}
+}
+$('#model').onfocus=loadCatalog;
+$('#model').onpointerdown=loadCatalog;
+async function changeSettings(model,effort,profile=selection.profile,cwd){
+ if(busy || running || settingsPending)return;
+ settingsPending=true;updateControls();
+ const current=view;
+ try{const next=await tool('set_model_options',{agent,room,model,effort,profile,cwd});if(current===view){selectedModelMeta=models.find(row=>row.id===next.model)||null;selection={model:next.model,effort:next.effort,profile:next.profile||profile,cwd:next.cwd};if(next.workspace)showWorkspace(next.workspace);status('대화 설정을 저장했습니다.');}}
+ catch(e){if(current===view)status(e.message);}
+ finally{if(current===view){settingsPending=false;showWorkspace(workspace);showSelection();}}
+}
+$('#cwd').onchange=e=>changeSettings(selection.model,selection.effort,selection.profile,e.target.value);
+$('#profile').onchange=e=>changeSettings(selection.model,selection.effort,e.target.value);
+$('#model').onchange=e=>{
+ const id=e.target.value;
+ const levels=models.find(row=>row.id===id)?.levels || [];
+ changeSettings(id,levels.includes(selection.effort)?selection.effort:'',selection.profile);
+};
+$('#effort').onchange=e=>changeSettings(selection.model,e.target.value,selection.profile);
+function rpc(method,params,timeout=320000){return new Promise((resolve,reject)=>{const id=++seq;const timer=setTimeout(()=>{pending.delete(id);const err=Error('패널 대기 시간이 끝났습니다. 응답은 계속 작성될 수 있으니 기록을 확인하세요.');err.panelTimeout=true;reject(err)},timeout);pending.set(id,{resolve,reject,timer});parent.postMessage({jsonrpc:'2.0',id,method,params},'*')})}
+window.addEventListener('message',e=>{if(e.source!==parent)return;const m=e.data;if(!m || m.jsonrpc!=='2.0')return;
+ if(m.method==='ui/notifications/tool-result' || m.method==='ui/notifications/tool-input'){
+   const params=m.params || {};
+   let value=params.structuredContent?.room || params.arguments?.room;
+   if(!value && params.content?.[0]?.type==='text'){try{value=JSON.parse(params.content[0].text).room}catch{}}
+
+   if(validRoom(value)) bind(value);
+   else if(m.method==='ui/notifications/tool-result' && m.params?.structuredContent?.panel && bound){bound='';if(initialized)openRoom('');}
+   return;
+ }
+ if(m.method==='ui/notifications/host-context-changed'){
+   const id=m.params?.conversationId;
+   if(validRoom('ag:'+id)) bind('ag:'+id);
+   return;
+ }
+ if(m.method && m.id!=null){parent.postMessage({jsonrpc:'2.0',id:m.id,result:{}},'*');return}
+ const p=pending.get(m.id);if(!p)return;pending.delete(m.id);clearTimeout(p.timer);if(m.error)p.reject(Error(m.error.message));else p.resolve(m.result)});
+async function tool(name,args,timeout){const r=await rpc('tools/call',{name,arguments:args},timeout);if(r.isError)throw Error(r.content[0].text);if(r.structuredContent)return r.structuredContent;const txt=r.content?.[0]?.text||'';try{return JSON.parse(txt)}catch{return {text:txt}}}
+function status(s){$('#status').textContent=s}
+function duration(ms){const s=Math.max(0,Math.round(ms/1000)),m=Math.floor(s/60);return m?m+'분 '+(s%60)+'초':s+'초'}
+function usageBadge(raw){
+ if(!raw)return null;
+ try{
+   const u=JSON.parse(raw);
+   if(typeof u?.input_total!=='number')return null;
+   const total=u.input_total+(u.output_total||0);
+   const pct=u.input_total?Math.round(100*(u.cache_read||0)/u.input_total):0;
+   const el=document.createElement('span');
+   el.textContent='입력 '+u.input_total.toLocaleString()+(u.cache_read?' (캐시 '+pct+'%)':'')+' · 출력 '+(u.output_total||0).toLocaleString();
+   const near=u.context_window>0 && (u.context_used ?? total)>=u.context_window*0.85;
+   if(total>=100000 || near){el.className='warn';el.title=near?'컨텍스트 창의 85% 이상':'단일 턴 100,000 토큰 이상';}
+   return el;
+ }catch{return null;}
+}
+function meta(t){
+ const parts=[names[agent],t.model || 'CLI 기본 모델'];
+ if(t.effort)parts.push(t.effort);
+ if(t.profile)parts.push(t.profile);
+ if(t.status==='running'){const span=document.createElement('span');span.className='elapsed';span.dataset.started=t.started;span.textContent=duration(Date.now()-t.started);return [parts.join(' · ')+' · 작성 중 ',span];}
+ if(t.finished && t.started)parts.push(duration(t.finished-t.started));
+ const badge=usageBadge(t.usage_json);
+ return badge?[parts.join(' · ')+' · ',badge]:[parts.join(' · ')];
+}
+function line(who,text){const el=document.createElement('article'),tag=document.createElement('small');tag.append(...(Array.isArray(who)?who:[who]));el.append(tag,document.createTextNode(text||''));return el}
+function tickElapsed(){for(const el of document.querySelectorAll('.elapsed'))el.textContent=duration(Date.now()-Number(el.dataset.started))}
+function renderTurn(t){
+   const log=$('#log');
+   const previous=log.querySelector('article[data-turn-id="'+CSS.escape(t.id)+'"]');
+   let body=t.answer || t.partial || (t.status==='running'?'응답 작성 중…':'');
+   const el=line(meta(t),body);
+   if(t.status==='running'){el.classList.add('running');if(t.activity){const a=document.createElement('span');a.className='activity';a.textContent=t.activity;el.append(a);}}
+   if(t.status!=='done' && t.status!=='running' && t.error){const n=document.createElement('span');n.className='note';n.textContent=(t.partial?'(중간까지 받은 내용) ':'')+t.error;el.append(n);}
+   if(t.status==='done' && t.answer && !legacy){const b=document.createElement('button');b.type='button';b.className='relay';b.textContent=names[other]+'에게 전달';b.onclick=()=>{if(busy||running)return;source=t.id;$('#send').textContent='전달';$('#msg').placeholder='상대에게 보낼 검토 요청 (선택)';status(names[other]+'에게 전달할 답변 선택됨');$('#msg').focus()};el.append(document.createElement('br'),b)}
+   el.dataset.turnId=t.id;
+   if(previous)previous.replaceWith(el);
+   else log.append(line(names[t.sender]+' → '+names[agent],t.prompt),el);
+}
+async function refresh(full=false){
+ if(!room || refreshRequest)return refreshRequest;
+ const current=view;
+ const active=running?turnMap.get(turnOrder.at(-1)):null;
+ const args={agent,room:legacy?'old:'+room:room,view:full?'full':'changes'};
+ if(!full){
+   args.sinceUpdated=active?lastUpdated:lastUpdated+1;
+   if(active){
+     args.runningId=active.id;args.partialOffset=active.partial?.length||0;
+     args.partialVersion=active.partial_version||0;
+   }
+ }
+ const request=tool('chat_history',args);
+ refreshRequest=request;
+ try{
+   const data=await request;if(current!==view)return;
+   const rows=full?data.turns:data.changed;
+   if(!rows.length)return;
+   const changed=[];
+   for(const row of rows){
+     const stamp=row.updated ?? row.finished ?? row.started;
+     lastUpdated=Math.max(lastUpdated,stamp);
+     const prev=turnMap.get(row.id);
+     if(prev && prev.updated===row.updated)continue;
+     if(typeof row.partialDelta==='string'){
+       row.partial=(prev?.partial||'')+row.partialDelta;
+       delete row.partialDelta;
+     }
+     if(!prev)turnOrder.push(row.id);
+     turnMap.set(row.id,row);changed.push(row);
+   }
+   if(!full)lastUpdated=Math.max(lastUpdated,data.maxUpdated);
+   if(!changed.length)return;
+   const log=$('#log'),stick=log.scrollHeight-log.scrollTop-log.clientHeight<60;
+   for(const t of changed)renderTurn(t);
+   const last=turnMap.get(turnOrder.at(-1)),wasRunning=running;
+   running=!legacy && last?.status==='running';
+   if(!running)stopping=false;
+   if(wasRunning!==running)updateControls();
+   if(running)status(last.activity||'응답을 작성하는 중…');
+   else if(wasRunning && !busy)status(last?.status==='done'?'연결됨':(last?.error||'연결됨'));
+   if(stick)log.scrollTop=log.scrollHeight;
+ }finally{if(refreshRequest===request)refreshRequest=null;}
+}
+function reset(){source=null;$('#send').textContent='보내기';$('#msg').placeholder='__NAME__에게 메시지 보내기'}
+function validRoom(value){return typeof value==='string' && /^ag:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)}
+function bind(value){
+ if(bound===value)return;
+ bound=value;
+ if(initialized)openRoom(value);
+}
+async function openRoom(value){
+ const current=++view;
+ const picker=$('#session');
+ if(value && !Array.from(picker.options).some(o=>o.value===value))picker.add(new Option('Antigravity · '+value.slice(3,11),value));
+ picker.value=value;legacy=value.startsWith('old:');room=legacy?value.slice(4):value;
+ turnMap.clear();turnOrder.length=0;lastUpdated=0;refreshRequest=null;catalogRequest=null;
+ workspaces=[];selectedModelMeta=null;catalogVersion='';
+ source=null;ready=false;busy=false;running=false;stopping=false;settingsPending=false;
+ $('#msg').value='';$('#log').replaceChildren();models=[];selection={model:'',effort:'',profile:'light'};
+ reset();showSelection();showWorkspace(null);$('#follow').hidden=!!value || !canFollow;
+ if(!room){status('사용할 Antigravity 세션을 선택하세요.');return;}
+ status('불러오는 중…');
+ try{
+   await Promise.all([refresh(true),legacy?Promise.resolve():loadSettings()]);
+   if(current===view){ready=true;if(!running)status(legacy?'이전 대화 기록':'연결됨');}
+ }catch(e){if(current===view)status(e.message);}
+ finally{if(current===view)updateControls();}
+}
+$('#session').onchange=e=>openRoom(e.target.value);
+let canFollow=false;
+$('#follow').onclick=async()=>{try{await rpc('ui/message',{role:'user',content:[{type:'text',text:'현재 Antigravity 대화에서 codex-claude-chat_chats의 open_'+agent+' 도구를 호출해 이 세션의 패널을 열어줘.'}]});status('현재 대화에서 패널을 여는 중…');}catch(e){status(e.message)}};
+$('#stop').onclick=async()=>{if(!running||stopping)return;const current=view;stopping=true;updateControls();status('중지하는 중…');try{await tool('cancel_turn',{agent,room});await refresh();}catch(e){if(current===view){stopping=false;status(e.message);updateControls();}}};
+$('#msg').onkeydown=e=>{if(e.key==='Escape'){reset();status('연결됨')}if(e.key==='Enter' && !e.shiftKey && !e.isComposing){e.preventDefault();$('form').requestSubmit()}};
+$('form').onsubmit=async e=>{e.preventDefault();if(!ready||busy||running||settingsPending||!room||legacy)return;const current=view,forwarding=source;const message=$('#msg').value.trim() || (forwarding?'이 답변을 검토하고 의견을 주세요.':'');if(!message)return;
+ busy=true;updateControls();status('응답을 기다리는 중…');
+ const request=tool(forwarding?'relay_reply':'ask_agent',{room,agent:forwarding?other:agent,message,id:crypto.randomUUID(),returnMode:'receipt',...(forwarding?{source:forwarding}:{})},ASK_TIMEOUT);
+ if(!forwarding){$('#msg').value='';}
+ setTimeout(()=>{if(current===view)refresh().catch(()=>{})},400);
+ try{const receipt=await request;if(current!==view)return;$('#msg').value='';reset();await refresh();if(current===view)status(receipt.budgetWarning || (forwarding?names[other]+' 탭에서 답변을 확인하세요.':'연결됨'))}
+ catch(e){if(current===view){status(e.message);if(!e.panelTimeout && !forwarding && !$('#msg').value)$('#msg').value=message;refresh().catch(()=>{})}}
+ finally{if(current===view){busy=false;updateControls()}}};
+(async()=>{try{const init=await rpc('ui/initialize',{protocolVersion:'2026-01-26',appInfo:{name:'__NAME__ chat',version:'1.6.0'},appCapabilities:{}});parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized'},'*');canFollow=!!init.hostCapabilities?.message;
+ const catalog=JSON.parse($('#catalog').textContent);
+ const picker=$('#session');for(const entry of catalog.sessions)picker.add(new Option(entry.label+' · '+entry.room.slice(3,11),entry.room));
+ if(catalog.legacy.length){const group=document.createElement('optgroup');group.label='이전 대화 기록';for(const name of catalog.legacy)group.append(new Option(name,'old:'+name));picker.append(group);}
+ const host='ag:'+init.hostContext?.conversationId;
+ bound=bound || (validRoom(host)?host:'') || catalog.room || '';
+ initialized=true;await openRoom(bound);
+ setInterval(tickElapsed,1000);
+ let tick=0;
+ setInterval(()=>{tick++;if(!document.hidden&&ready&&room&&(busy||running||tick%2===0))refresh().catch(e=>status(e.message))},2000)}catch(e){status(e.message)}})();
+</script></body></html>

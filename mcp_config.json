@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "chats": {
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "cwd": "${PLUGIN_ROOT}",
+      "args": [
+        "${PLUGIN_ROOT}/server.mjs"
+      ],
+      "timeoutSeconds": 1830
+    }
+  }
+}

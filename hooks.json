@@ -1,0 +1,16 @@
+{
+  "bind-chat-session": {
+    "PreToolUse": [
+      {
+        "matcher": "^(call_mcp_tool|.*codex[-_]claude[-_]chat[-_]chats.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bind-session.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

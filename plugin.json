@@ -1,0 +1,11 @@
+{
+  "name": "codex-claude-chat",
+  "displayName": "Codex & Claude Code",
+  "description": "Codex와 Claude Code 채팅 패널 및 양방향 답변 전달",
+  "version": "1.7.0",
+  "suggestedPrompts": [
+    "Codex 채팅 패널 열어줘",
+    "Claude Code 채팅 패널 열어줘",
+    "Codex의 답변을 Claude Code에게 보내 검토해줘"
+  ]
+}
